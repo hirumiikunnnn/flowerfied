@@ -153,6 +153,7 @@ FIREFLY = np.array([170, 255, 90], np.float32)
 
 def render_scene(t):
     """Paint one frame. Returns (GH, GW, 3) colour buffer, forced-glyph map, moon visibility."""
+    t %= LOOP
     buf = sky.copy()
     glyph = np.full((GH, GW), -1, np.int32)           # forced glyph per cell, -1 = by brightness
 
@@ -231,6 +232,7 @@ def render_scene(t):
 
     # Treeline, then a faint drifting mist band over its feet.
     buf[trees] = (2, 3, 8)
+    glyph[trees] = -1                                   # trees hide daisy glyphs behind them
     mn = scroll(mist_noise, 1, t)[3]
     mist = np.exp(-((Y - HZ - 1.5) / 2.0) ** 2) * (0.6 + 0.25 * mn[None, :]).clip(0, 1) * 0.3 * (0.7 + 0.3 * vis)
     buf += (np.array([108, 124, 168], np.float32) - buf) * mist[..., None]
