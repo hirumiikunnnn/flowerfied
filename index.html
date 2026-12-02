@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>flowerfied</title>
+<meta name="description" content="A looping night meadow drawn in tiny letters. Tap the grass and something peeks out.">
+<meta name="theme-color" content="#04060c">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2304060c'/%3E%3Ctext x='8' y='12.5' font-size='12' text-anchor='middle' fill='%23f0f2f8' font-family='monospace'%3E@%3C/text%3E%3C/svg%3E">
+<style>
+  html, body { margin: 0; height: 100%; background: #04060c; overflow: hidden; }
+  body { display: grid; place-items: center; height: 100vh; height: 100dvh; }
+  canvas {
+    display: block; width: min(100vw, calc(100vh * 9 / 16)); width: min(100vw, calc(100dvh * 9 / 16));
+    height: auto; aspect-ratio: 9 / 16;   /* vh line = fallback for browsers without dvh */
+    touch-action: manipulation; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  }
+  #hint {
+    position: fixed; left: 50%; top: calc(env(safe-area-inset-top) + 16px); transform: translateX(-50%);
+    font: 12px/1 ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace; letter-spacing: .08em;
+    color: #9aa6c0; background: rgba(4, 6, 12, .6); padding: 7px 11px; border-radius: 4px;
+    pointer-events: none; transition: opacity .9s ease;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="540" height="960" role="img"
+  aria-label="Night meadow drawn in tinted letters: moon, clouds, treeline, swaying daisies and fireflies. Tap the grass to make an animal peek out."></canvas>
+<div id="hint">tap the meadow</div>
+<script>
+"use strict";
+// Same scene as liminal_space_field.py, ported to canvas. Seeded (7) so the layout is the same every visit.
+const WIN_W = 540, WIN_H = 960, CW = 5, CH = 8, GW = 108, GH = 120, FPS = 30, LOOP = 40;
+const HZ = 60, FR = GH - HZ, N_DAISIES = 1300, N_FIREFLIES = 24, TAU = Math.PI * 2;
+const RAMP = " .,-'`:;~^=+<>ivcxzosaenumwXAEKHMNW#@%&", EXTRA = "|/\\-=@o*.'";
+const NR = RAMP.length, GI = {}; [...EXTRA].forEach((c, i) => (GI[c] = i));
+const MONO = "'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, monospace";
+
+let seed = 7;
+function rand() {                              // mulberry32
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const uni = (a, b) => a + (b - a) * rand();
+const clamp01 = v => (v < 0 ? 0 : v > 1 ? 1 : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const mod = (a, n) => ((a % n) + n) % n;
+
+// Periodic 1/f^beta noise as a sum of integer-frequency waves: wraps in x, so scrolling it loops.
+function noiseTile(h, w, beta, K = 10) {
+  const out = new Float32Array(h * w), waves = [];
+  for (let ky = -K; ky <= K; ky++) for (let kx = 0; kx <= K; kx++) {
+    if (kx === 0 && ky <= 0) continue;
+    const k = Math.hypot(kx / w, ky / h);
+    waves.push([kx, ky, (rand() + 0.2) / Math.pow(k * 100, beta), rand() * TAU]);
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let v = 0;
+    for (const [kx, ky, a, p] of waves) v += a * Math.cos(TAU * (kx * x / w + ky * y / h) + p);
+    out[y * w + x] = v;
+  }
+  let m = 0, s = 0;
+  for (const v of out) m += v; m /= out.length;
+  for (const v of out) s += (v - m) ** 2; s = Math.sqrt(s / out.length);
+  for (let i = 0; i < out.length; i++) out[i] = (out[i] - m) / s;
+  return out;
+}
+function sampleX(tile, w, y, x) {              // linear interpolation along wrapped x
+  x = mod(x, w); const x0 = Math.floor(x) % w, f = x - Math.floor(x), r = y * w;
+  return tile[r + x0] * (1 - f) + tile[r + (x0 + 1) % w] * f;
+}
+
+// ---------- static scene ----------
+const N = GW * GH;
+const SKY_TOP = [34, 62, 158], SKY_BOT = [10, 18, 54];
+const MOON_X = GW * 0.68 * CW, MOON_Y = GH * 0.15 * CH, MOON_R = 26;
+const moonD = new Float32Array(N), moonEdge = new Float32Array(N), moonHalo = new Float32Array(N);
+const moonNear = new Float32Array(N), moonGlow = new Float32Array(N), moonCells = [];
+for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+  const i = y * GW + x, d = Math.hypot(x * CW - MOON_X, y * CH - MOON_Y);
+  moonD[i] = d;
+  moonEdge[i] = clamp01((MOON_R + 1.5 - d) / 3);
+  moonHalo[i] = Math.exp(-((d / 85) ** 2)) * 0.55 + Math.exp(-((d / 220) ** 2)) * 0.25;
+  moonNear[i] = Math.exp(-((d / 170) ** 2));
+  moonGlow[i] = Math.exp(-((d / 160) ** 2));
+  if (d < MOON_R && y < HZ) moonCells.push(i);
+}
+const cloudFar = noiseTile(HZ, GW, 1.6), cloudNear = noiseTile(HZ, GW, 1.35), mistTile = noiseTile(1, GW, 1.2);
+const cloudFade = new Float32Array(HZ);
+for (let y = 0; y < HZ; y++) cloudFade[y] = clamp01((HZ - y) / (HZ * 0.35));
+
+// Jagged conifer treeline.
+const treeH = new Float32Array(GW);
+for (let x = 0; x < GW; x++) treeH[x] = 1.5 + rand() * 1.2;
+const slope = CW / (CH * 0.24);
+for (let k = 0; k < 80; k++) {
+  const c = uni(-4, GW + 4), h = uni(2.5, 13) * (rand() < 0.3 ? 0.6 : 1);
+  for (let x = 0; x < GW; x++) treeH[x] = Math.max(treeH[x], h - Math.abs(x - c) * slope);
+}
+const isTree = new Uint8Array(N);
+for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) isTree[y * GW + x] = y >= HZ - treeH[x] && y < HZ + 1;
+
+// Field.
+const grassTex = new Float32Array(FR * GW);
+for (let i = 0; i < grassTex.length; i++) grassTex[i] = rand();
+for (let y = FR - 1; y > 0; y--) for (let x = 0; x < GW; x++)
+  grassTex[y * GW + x] = 0.5 * grassTex[y * GW + x] + 0.5 * grassTex[(y - 1) * GW + x];   // short blades
+const wobble = noiseTile(FR, GW, 1.4); for (let i = 0; i < wobble.length; i++) wobble[i] *= 0.9;
+const GRASS_FAR = [16, 36, 36], GRASS_NEAR = [28, 86, 38], FOG = [22, 32, 62];
+
+function gust(wx, z, wob, t) {                 // travelling wind: sine of world x + depth + time + noise
+  const s = Math.sin(1.3 * wx + 0.22 * z + wob - TAU * 6 * t / LOOP);
+  const env = 0.65 + 0.35 * Math.sin(TAU * 2 * t / LOOP + 0.04 * wx);
+  return s > 0 ? s * s * env : 0;
+}
+
+// Daisies, sorted far -> near for painter's order.
+const daisies = [];
+for (let i = 0; i < N_DAISIES; i++) {
+  const r = 0.4 + (FR + 0.5) * rand() ** 6, x = uni(0, GW), y = HZ + r - 0.6, s = clamp01(r / FR), z = FR / r;
+  const cls = s < 0.1 ? 0 : s < 0.28 ? 1 : s < 0.66 ? 2 : 3;
+  const len = cls === 3 ? Math.min(Math.round(2 + 3.2 * s * uni(0.75, 1.1)), 5) : cls === 2 ? 1 + (rand() < 0.6) : 0;
+  const blue = rand() < 0.06;
+  daisies.push({ r, x, y, s, z, cls, len, wx: (x - GW / 2) / GW * z * 2,
+    wob: wobble[Math.min(FR - 1, Math.max(0, Math.floor(y) - HZ)) * GW + (Math.floor(x) % GW)],
+    freq: 9 + Math.floor(rand() * 8), phase: rand() * TAU, stiff: uni(0.7, 1.2),
+    leafL: rand() < 0.7, leafR: rand() < 0.7, petal: blue ? [110, 150, 255] : [240, 242, 248] });
+}
+daisies.sort((a, b) => a.r - b.r);
+const CENTRE = [250, 196, 40], STEM = [72, 168, 62], LEAF = [50, 136, 48], SHADE = [0.72, 0.75, 0.86];
+// Head cells per class: [dy, dx, glyph, kind] with kind 0 petal, 1 shaded petal, 2 centre.
+const HEADS = [
+  [[0, 0, ".", 0]],
+  [[0, 0, "*", 0]],
+  [[-1, 0, ".", 0], [0, -1, "-", 0], [0, 1, "-", 0], [0, 0, "o", 2]],
+  [[-1, -1, "\\", 0], [-1, 0, "|", 0], [-1, 1, "/", 0], [0, -2, "-", 0], [0, -1, "=", 0],
+   [0, 1, "=", 0], [0, 2, "-", 0], [1, -1, "/", 1], [1, 1, "\\", 1], [0, 0, "@", 2]],
+];
+
+// Fireflies: integer-frequency paths and pulses, so they loop with the scene.
+const flies = [];
+for (let i = 0; i < N_FIREFLIES; i++) flies.push({
+  bx: uni(4, GW - 4) * CW, by: (HZ + uni(1, FR - 6)) * CH, ax: uni(15, 45), ay: uni(6, 22),
+  fx: 1 + Math.floor(rand() * 3), fy: 1 + Math.floor(rand() * 3), px: rand() * TAU, py: rand() * TAU,
+  k: 7 + Math.floor(rand() * 9), ph: rand() * TAU });
+
+// ---------- meadow visitors (tap) ----------
+// Sprites drawn in letters; "E" is replaced by the eyes: [open, blink, glance].
+const ANIMALS = [
+  { name: "rabbit", col: [218, 212, 202], lines: [" (\\_/)", " (E)", " (\")(\")"], eyes: ["o.o", "-.-", "o.O"] },
+  { name: "hedgehog", col: [184, 134, 92], lines: ["  ,;;;;;,", " (E;;;;;;;", "  `\"\" \"\"`"], eyes: ["o.", "-.", "O."] },
+  { name: "frog", col: [120, 210, 98], lines: ["  E", " (----)", "( >__< )", " ^^  ^^"], eyes: ["@..@", "-..-", "@..o"] },
+  { name: "fox", col: [238, 140, 66], lines: [" /\\_/\\", "( E )", " \\_v_/ ~", "  ) (_/"], eyes: ["o o", "- -", "o O"] },
+];
+const visitors = [];
+let lastAnimal = -1;
+function spawn(cx, cy, now) {
+  cy = Math.max(cy, HZ + 1.5);
+  let a; do a = Math.floor(Math.random() * ANIMALS.length); while (a === lastAnimal);
+  lastAnimal = a;
+  visitors.push({ a: ANIMALS[a], x: cx, y: cy, s: clamp01((cy - HZ) / FR), born: now });
+  if (visitors.length > 8) visitors.shift();
+}
+const LIFE = 3.2;
+function rustle(v, x, y, now) {                // daisies near a visitor bend away from it
+  const age = now - v.born; if (age > LIFE) return 0;
+  const R = 2 + 6 * v.s, d = Math.hypot(x - v.x, (y - v.y) * 1.6);
+  if (d >= R) return 0;
+  const env = age < 0.35 ? age / 0.35 : Math.exp(-(age - 0.35) / 0.8);
+  return Math.sign(x - v.x || 1) * 0.7 * (1 - d / R) * env;
+}
+
+// ---------- frame ----------
+const buf = new Float32Array(N * 3), glyph = new Int16Array(N);
+const aFar = new Float32Array(HZ * GW), aNear = new Float32Array(HZ * GW);
+function put(y, x, c, g) {
+  if (y < HZ || y >= GH || x < 0 || x >= GW) return;
+  const i = y * GW + x; buf[i * 3] = c[0]; buf[i * 3 + 1] = c[1]; buf[i * 3 + 2] = c[2]; glyph[i] = g;
+}
+function renderScene(t, now) {
+  t = mod(t, LOOP);
+  glyph.fill(-1);
+  const sF = GW * t / LOOP, sN = 2 * GW * t / LOOP;
+  for (let y = 0; y < HZ; y++) for (let x = 0; x < GW; x++) {
+    const i = y * GW + x;
+    aFar[i] = clamp01((sampleX(cloudFar, GW, y, x - sF) - 0.15) / 1.1) * cloudFade[y] * 0.85;
+    aNear[i] = clamp01((sampleX(cloudNear, GW, y, x - sN) - 0.45) / 0.9) * cloudFade[y];
+  }
+  let clear = 0;
+  for (const i of moonCells) clear += (1 - aFar[i]) * (1 - aNear[i]);
+  const vis = clear / moonCells.length, light = 0.6 + 0.4 * vis;
+
+  // Sky, moon, clouds rim-lit on the moon side.
+  const layers = [[aFar, [30, 40, 78], [120, 135, 185]], [aNear, [22, 30, 60], [190, 200, 235]]];
+  for (let y = 0; y < HZ; y++) {
+    const f = Math.pow(y / HZ, 0.8);
+    for (let x = 0; x < GW; x++) {
+      const i = y * GW + x, e = moonEdge[i], h = moonHalo[i] * (0.35 + 0.65 * vis);
+      let c = [0, 1, 2].map(k => lerp(SKY_TOP[k], SKY_BOT[k], f));
+      c = c.map((v, k) => v + (255 - v) * e + [150, 170, 230][k] * h);
+      const side = x * CW > MOON_X ? -2 : 2, yUp = Math.max(0, y - 1);
+      for (const [a, base, lit] of layers) {
+        const toward = 0.5 * a[y * GW + mod(x + side, GW)] + 0.5 * a[yUp * GW + mod(x + side, GW)];
+        const rim = clamp01(a[i] - toward) * (0.15 + 0.85 * moonNear[i]);
+        for (let k = 0; k < 3; k++) {
+          const col = base[k] + lit[k] * (rim * 1.1 + moonGlow[i] * a[i] * 0.6);
+          c[k] += (col - c[k]) * a[i];
+        }
+      }
+      buf[i * 3] = c[0]; buf[i * 3 + 1] = c[1]; buf[i * 3 + 2] = c[2];
+    }
+  }
+
+  // Grass bent and brightened by travelling gusts.
+  for (let fy = 0; fy < FR; fy++) {
+    const r = fy + 0.6, z = FR / r, nr = clamp01(r / FR), fog = (1 - nr) ** 4;
+    for (let x = 0; x < GW; x++) {
+      const wx = (x - GW / 2) / GW * z * 2, g = gust(wx, z, wobble[fy * GW + x], t);
+      const tex = sampleX(grassTex, GW, fy, x - g * (0.4 + 2.4 * nr));
+      const i = ((HZ + fy) * GW + x) * 3, sheen = [40, 70, 46];
+      for (let k = 0; k < 3; k++) {
+        const v = lerp(GRASS_FAR[k], GRASS_NEAR[k], nr) * (0.5 + 0.75 * tex) * light + sheen[k] * g * nr * light;
+        buf[i + k] = lerp(v, FOG[k], fog);
+      }
+    }
+  }
+
+  // Daisies: stems bend like springs (late lean, recoil, own rhythm), pushed aside by visitors.
+  const ph = TAU * t / LOOP;
+  for (const d of daisies) {
+    let theta = d.stiff * (0.55 * gust(d.wx, d.z, d.wob, t - 0.25) - 0.2 * gust(d.wx, d.z, d.wob, t - 1.1)
+      + 0.1 * Math.sin(d.freq * ph + d.phase));
+    for (const v of visitors) theta += rustle(v, d.x, d.y, now);
+    const L = d.len, bend = Math.max(L, 0.5) * CH / CW * Math.sin(theta);
+    const drop = Math.round(L * (1 - Math.cos(theta)));
+    const fade = (0.45 + 0.55 * d.s) * light, mix = c => c.map((v, k) => lerp(FOG[k], v, fade));
+    const petal = mix(d.petal), shade = petal.map((v, k) => v * SHADE[k]);
+    const bx = Math.round(d.x), by = Math.round(d.y), hx = bx + Math.round(bend), hy = by - L + drop;
+    if (d.cls === 3) {
+      const leaf = mix(LEAF);
+      if (d.leafL) put(by, bx - 1, leaf, GI["\\"]);
+      if (d.leafR) put(by, bx + 1, leaf, GI["/"]);
+    }
+    if (L) {
+      const stem = mix(STEM);
+      for (let y = hy + 1; y <= by; y++) {     // curved stem: bends most near the head
+        const h = (by - y) / L, lean = 2 * bend * h / L;
+        put(y, Math.round(bx + bend * h * h), stem, lean > 0.45 ? GI["/"] : lean < -0.45 ? GI["\\"] : GI["|"]);
+      }
+    }
+    const cent = mix(CENTRE);
+    for (const [dy, dx, ch, kind] of HEADS[d.cls]) put(hy + dy, hx + dx, kind === 2 ? cent : kind === 1 ? shade : petal, GI[ch]);
+  }
+
+  // Treeline, then a faint drifting mist band.
+  for (let i = 0; i < N; i++) if (isTree[i]) { buf[i * 3] = 2; buf[i * 3 + 1] = 3; buf[i * 3 + 2] = 8; glyph[i] = -1; }
+  for (let y = HZ - 6; y < HZ + 9; y++) {
+    const band = Math.exp(-(((y - HZ - 1.5) / 2) ** 2)) * 0.3 * (0.7 + 0.3 * vis);
+    for (let x = 0; x < GW; x++) {
+      const m = band * clamp01(0.6 + 0.25 * sampleX(mistTile, GW, 0, x - GW * t / LOOP)), i = (y * GW + x) * 3;
+      buf[i] += (108 - buf[i]) * m; buf[i + 1] += (124 - buf[i + 1]) * m; buf[i + 2] += (168 - buf[i + 2]) * m;
+    }
+  }
+
+  // Fireflies: additive pulsing glows.
+  for (const f of flies) {
+    const fx = f.bx + f.ax * Math.sin(f.fx * ph + f.px), fy = f.by + f.ay * Math.sin(f.fy * ph + f.py);
+    const s = Math.sin(f.k * ph + f.ph), p = s > 0 ? s * s * s : 0;
+    if (p < 0.01) continue;
+    const cx = Math.round(fx / CW), cy = Math.round(fy / CH);
+    for (let y = Math.max(0, cy - 3); y <= Math.min(GH - 1, cy + 3); y++)
+      for (let x = Math.max(0, cx - 5); x <= Math.min(GW - 1, cx + 5); x++) {
+        const d2 = (x * CW - fx) ** 2 + (y * CH - fy) ** 2, g = (Math.exp(-d2 / 90) + Math.exp(-d2 / 14)) * p, i = (y * GW + x) * 3;
+        buf[i] += 170 * g; buf[i + 1] += 255 * g; buf[i + 2] += 90 * g;
+      }
+  }
+  return vis;
+}
+
+// ---------- glyph atlas + rendering ----------
+function buildAtlas() {
+  const chars = RAMP + EXTRA, c = document.createElement("canvas"), x = c.getContext("2d", { willReadFrequently: true });
+  x.font = `10px ${MONO}`;
+  const w = Math.ceil(x.measureText("M").width), h = 12;
+  c.width = w * chars.length; c.height = h;
+  x.font = `10px ${MONO}`; x.textBaseline = "top"; x.fillStyle = "#fff";
+  [...chars].forEach((ch, i) => x.fillText(ch, i * w, 0));
+  const small = document.createElement("canvas"), sx = small.getContext("2d", { willReadFrequently: true });
+  small.width = CW * chars.length; small.height = CH; sx.imageSmoothingQuality = "high";
+  [...chars].forEach((_, i) => sx.drawImage(c, i * w, 0, w, h, i * CW, 0, CW, CH));
+  const px = sx.getImageData(0, 0, small.width, CH).data;
+  const masks = [...chars].map((_, i) => {
+    const m = new Float32Array(CW * CH); let mx = 0;
+    for (let y = 0; y < CH; y++) for (let k = 0; k < CW; k++) { const v = px[(y * small.width + i * CW + k) * 4 + 3] / 255; m[y * CW + k] = v; mx = Math.max(mx, v); }
+    if (mx > 0) for (let j = 0; j < m.length; j++) m[j] /= mx;
+    return m;
+  });
+  const cover = m => m.reduce((a, b) => a + b, 0);
+  const order = [...RAMP].map((_, i) => i).sort((a, b) => cover(masks[a]) - cover(masks[b]) || a - b);
+  order[order.indexOf(0)] = order[0]; order[0] = 0;          // space stays darkest even if a font draws junk
+  // Weights 0..256 with a 10% background wash, ramp first (dark -> bright) then the forced glyphs.
+  return [...order, ...[...EXTRA].map((_, i) => NR + i)].map(i => Uint16Array.from(masks[i], v => Math.round((0.1 + 0.9 * v) * 256)));
+}
+
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const img = ctx.createImageData(WIN_W, WIN_H), out = img.data;
+for (let i = 3; i < out.length; i += 4) out[i] = 255;
+let atlas;
+function drawGlyphs() {
+  let letters = 0;
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const i = y * GW + x;
+    let r = Math.min(255, buf[i * 3]), g = Math.min(255, buf[i * 3 + 1]), b = Math.min(255, buf[i * 3 + 2]);
+    const lum = (0.3 * r + 0.59 * g + 0.11 * b) / 255;
+    let idx = glyph[i] >= 0 ? NR + glyph[i] : Math.min(NR - 1, Math.max(0, Math.floor((lum ** 0.55 - 0.12) * NR * 1.3)));
+    if (idx > 0) letters++;
+    r = Math.min(255, r * 1.35); g = Math.min(255, g * 1.35); b = Math.min(255, b * 1.35);
+    const w = atlas[idx];
+    for (let py = 0; py < CH; py++) {
+      let o = ((y * CH + py) * WIN_W + x * CW) * 4;
+      for (let px = 0; px < CW; px++, o += 4) {
+        const k = w[py * CW + px];
+        out[o] = (r * k) >> 8; out[o + 1] = (g * k) >> 8; out[o + 2] = (b * k) >> 8;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return letters;
+}
+
+function easeOutBack(x) { const c = 1.9; return 1 + (c + 1) * (x - 1) ** 3 + c * (x - 1) ** 2; }
+function drawVisitors(now, vis) {
+  const light = 0.85 + 0.15 * vis;
+  for (let n = visitors.length - 1; n >= 0; n--) if (now - visitors[n].born > LIFE) visitors.splice(n, 1);
+  [...visitors].sort((a, b) => a.y - b.y).forEach(v => {
+    const age = now - v.born, size = Math.round(8 + 15 * v.s), lh = size * 1.02;
+    ctx.font = `bold ${size}px ${MONO}`;
+    const cw = ctx.measureText("M").width;
+    const eyes = (age > 1.05 && age < 1.2) || (age > 2.05 && age < 2.17) ? v.a.eyes[1] : age > 1.4 && age < 1.9 ? v.a.eyes[2] : v.a.eyes[0];
+    const lines = v.a.lines.map(l => l.replace("E", eyes)), H = lines.length * lh;
+    const rise = age < 0.35 ? easeOutBack(age / 0.35) : age < 2.6 ? 1 : 1 - ((age - 2.6) / (LIFE - 2.6)) ** 3;
+    const ground = (v.y + 0.5) * CH, top = ground - H * rise, x0 = v.x * CW - (Math.max(...lines.map(l => l.length)) * cw) / 2;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, WIN_W, ground); ctx.clip();            // rises out of the grass
+    ctx.textBaseline = "top"; ctx.shadowColor = "rgba(2,4,8,.95)"; ctx.shadowBlur = 6;
+    ctx.fillStyle = `rgb(${v.a.col.map(c => Math.round(c * light)).join(",")})`;
+    for (let pass = 0; pass < 2; pass++) lines.forEach((l, i) => ctx.fillText(l, x0, top + i * lh));   // 2 passes: darker halo
+    ctx.restore();
+  });
+}
+
+function drawHud(vis, letters) {
+  const s = `daisies ${N_DAISIES.toLocaleString("en")}  moon ${Math.round(vis * 100)}%  fireflies ${N_FIREFLIES}  letters ${letters.toLocaleString("en")}`;
+  ctx.font = `11px ${MONO}`; ctx.textBaseline = "top";
+  const w = ctx.measureText(s).width;
+  ctx.fillStyle = "#04060c"; ctx.fillRect(4, WIN_H - 20, w + 8, 16);
+  ctx.fillStyle = "rgb(110,120,142)"; ctx.fillText(s, 8, WIN_H - 18);
+}
+
+// ---------- loop + input ----------
+let paused = false, sceneT = 0, last = performance.now(), acc = 1 / FPS;
+const hint = document.getElementById("hint");
+setTimeout(() => (hint.style.opacity = 0), 7000);
+function tick(nowMs) {
+  const dt = Math.min(0.25, (nowMs - last) / 1000); last = nowMs;
+  if (!paused) sceneT += dt;                     // one pausable clock for scene and visitors
+  acc += dt;
+  if (acc >= 1 / FPS) {                          // draw at ~30 fps
+    acc %= 1 / FPS;
+    const now = sceneT, vis = renderScene(sceneT, now);
+    const letters = drawGlyphs();
+    drawVisitors(now, vis);
+    drawHud(vis, letters);
+  }
+  requestAnimationFrame(tick);
+}
+canvas.addEventListener("pointerdown", e => {
+  if (paused || !e.isPrimary || e.button !== 0) return;      // no spawns while paused, on right-click or 2nd finger
+  const r = canvas.getBoundingClientRect();
+  spawn((e.clientX - r.left) / r.width * GW, (e.clientY - r.top) / r.height * GH, sceneT);
+  hint.style.opacity = 0;
+});
+addEventListener("keydown", e => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === " ") { paused = !paused; e.preventDefault(); }
+  else if (e.key.toLowerCase() === "s") canvas.toBlob(b => {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(b);
+    a.download = `flowerfied-${Date.now()}.png`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+});
+(document.fonts ? document.fonts.ready : Promise.resolve()).then(() => { atlas = buildAtlas(); requestAnimationFrame(tick); });
+</script>
+</body>
+</html>
